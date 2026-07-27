@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError, EndpointConnectionError
 from config.database import build_database_config
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.test import TestCase, override_settings
@@ -19,6 +20,7 @@ from .services.ai_service import (
     generate_with_bedrock,
 )
 from .services.prompts import build_skill_gap_prompt
+from .throttles import SkillGapBurstThrottle, SkillGapDailyThrottle
 
 
 class HealthCheckTests(TestCase):
@@ -57,6 +59,10 @@ class ExistingEndpointsTests(TestCase):
 @override_settings(AI_PROVIDER='mock', AI_API_KEY='', AI_MODEL='mock-local')
 class SkillGapEndpointTests(TestCase):
     def setUp(self):
+        # DRF throttling stores request history in Django's cache.
+        # Clearing it prevents one test from rate-limiting another.
+        cache.clear()
+
         self.profile = StudentProfile.objects.create(
             full_name='Jane Doe',
             field_of_study='Computer Science',
@@ -76,6 +82,13 @@ class SkillGapEndpointTests(TestCase):
             input_type='Career Goal',
             content='I want to become a cloud engineer.',
         )
+
+
+
+    def tearDown(self):
+        # Ensure throttle counters do not leak into later tests.
+        cache.clear()
+        super().tearDown()
 
     def url(self, profile_id):
         return f'/api/profiles/{profile_id}/generate-skill-gap/'
@@ -146,6 +159,31 @@ class SkillGapEndpointTests(TestCase):
     def test_get_is_not_allowed(self):
         self.assertEqual(self.client.get(self.url(self.profile.pk)).status_code, 405)
 
+
+    def test_skill_gap_endpoint_is_rate_limited(self):
+        """Repeated AI requests should eventually receive HTTP 429."""
+        cache.clear()
+
+        with (
+            patch.object(
+                SkillGapBurstThrottle,
+                "get_rate",
+                return_value="2/min",
+            ),
+            patch.object(
+                SkillGapDailyThrottle,
+                "get_rate",
+                return_value="100/day",
+            ),
+        ):
+            first = self.client.post(self.url(self.profile.pk))
+            second = self.client.post(self.url(self.profile.pk))
+            third = self.client.post(self.url(self.profile.pk))
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(third.status_code, 429)
+        self.assertIn("detail", third.json())    
 
 def bedrock_response(text='Generated analysis text.', stop_reason='end_turn'):
     """A minimal, realistic Bedrock Converse response."""
