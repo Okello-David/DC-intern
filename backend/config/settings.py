@@ -272,3 +272,18 @@ SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=0, cast=int)
 SESSION_COOKIE_SECURE = config('SESSION_COOKIE_SECURE', default=False, cast=bool)
 
 CSRF_COOKIE_SECURE = config('CSRF_COOKIE_SECURE', default=False, cast=bool)
+
+
+# Django REST Framework security and usage controls
+REST_FRAMEWORK = {
+    "DEFAULT_THROTTLE_RATES": {
+        "skill_gap_burst": config(
+            "AI_THROTTLE_BURST_RATE",
+            default="3/min",
+        ),
+        "skill_gap_daily": config(
+            "AI_THROTTLE_DAILY_RATE",
+            default="20/day",
+        ),
+    },
+}
