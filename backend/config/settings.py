@@ -27,13 +27,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # No secret is ever hard-coded in this file.
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = config('DEBUG', default=True, cast=bool)
+DEBUG = config('DEBUG', default=False, cast=bool)
 
 # SECURITY WARNING: keep the secret key used in production secret!
 # A throwaway key is allowed for local development only. With DEBUG off (any
 # real deployment) a SECRET_KEY must be supplied by the environment, so a
 # misconfigured server fails loudly instead of running on a public default.
-SECRET_KEY = config('SECRET_KEY', default='' if not DEBUG else 'django-insecure-local-development-only-key')
+SECRET_KEY = config('SECRET_KEY')
 if not SECRET_KEY:
     raise ImproperlyConfigured(
         'SECRET_KEY environment variable is required when DEBUG is False.'
@@ -264,3 +264,11 @@ if USE_HTTPS:
     SECURE_HSTS_SECONDS = 31536000  # 1 year
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
+
+SECURE_SSL_REDIRECT = config('SECURE_SSL_REDIRECT', default=False, cast=bool)
+
+SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=0, cast=int)
+
+SESSION_COOKIE_SECURE = config('SESSION_COOKIE_SECURE', default=False, cast=bool)
+
+CSRF_COOKIE_SECURE = config('CSRF_COOKIE_SECURE', default=False, cast=bool)

@@ -52,8 +52,30 @@ The application may process:
 - Vulnerable third-party dependencies
 
 ## 5. Baseline Findings
+### Django Deployment Check
 
-To be completed after running the security checks.
+The initial Django production deployment check reported six warnings:
+
+1. DEBUG was enabled.
+2. The Django secret key was weak or development-oriented.
+3. HTTPS redirection was not enabled.
+4. HSTS was not configured.
+5. Session cookies were not restricted to HTTPS.
+6. CSRF cookies were not restricted to HTTPS.
+
+The DEBUG and secret-key findings were marked for immediate correction.
+The HTTPS-dependent controls were deferred until TLS/HTTPS is implemented.
+
+### Frontend Dependency Audit
+
+The production frontend dependency audit reported zero known
+vulnerabilities at the time of testing.
+
+### Repository Secret Review
+
+Only environment-variable example files were tracked. A further review
+was scheduled to confirm that they contain placeholders rather than
+real credentials.
 
 ## 6. Security Improvements Implemented
 
