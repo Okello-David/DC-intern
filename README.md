@@ -175,17 +175,15 @@ on AWS that produces AI-assisted recommendations."
 | Private Amazon RDS PostgreSQL deployed | ✅ Complete |
 | Django backend deployed to EC2 | ✅ Complete and verified |
 | Nginx and Gunicorn configured | ✅ Complete and verified |
-| React frontend production build and deployment | ✅ Build and deployment files complete — not yet published on the instance |
+| React frontend production build and deployment | ✅ Published on the instance and serving from Nginx |
 | Amazon Bedrock integration added | ✅ Implemented and tested against a mocked client — **not yet enabled or called** |
-| Live application link | 📍 `http://<ec2-public-address>/` — placeholder until an Elastic IP is allocated; the address changes on stop/start |
+| Live application link | 🔗 **http://16.192.137.239/** — Elastic IP `eipalloc-092f360119a68f339`, stable across stop/start |
 | Week 4 documentation and report | ✅ Complete |
 
-**Two things are deliberately not claimed.** No Amazon Bedrock request has ever
+**One thing is deliberately not claimed.** No Amazon Bedrock request has ever
 been made from this project — model access is not enabled in the account and the
-instance role has no `bedrock:InvokeModel` permission. And the frontend
-deployment script has not yet been executed on the EC2 instance, though the
-build it runs has been verified locally. Everything else in this section is
-deployed and verified.
+instance role has no `bedrock:InvokeModel` permission. Everything else in this
+section is deployed and verified.
 
 Week 4 documentation:
 [`WEEK4_WEEKLY_REPORT.md`](docs/WEEK4_WEEKLY_REPORT.md) (supervisor report) ·
@@ -362,13 +360,61 @@ modes: [`docs/WEEK4_AI_AND_DEPLOYMENT.md`](docs/WEEK4_AI_AND_DEPLOYMENT.md)
 - **Documented:** `AI_PROMPT_DOCUMENTATION.md`, `WEEK4_DEPLOYMENT_NOTES.md`, and
   `WEEK4_WEEKLY_REPORT.md`, plus updates to all three READMEs.
 
+### Day 6 — Incident: every API call returned `400` after an instance restart
+
+The morning after the deployment the page still loaded, but every request from
+it failed with `Request failed with status 400`.
+
+- **Symptom that identifies it in one command.** `curl` the health endpoint
+  twice — once normally, once with a `Host` header the server already trusts:
+
+  ```bash
+  curl -i http://<public-ip>/api/health/                        # 400, Django's own error page
+  curl -i -H 'Host: 127.0.0.1' http://<public-ip>/api/health/   # 200 {"status":"ok"}
+  ```
+
+  Two different answers to the same URL means the request reaches a healthy
+  Django and is rejected on the **host name**, not on the data, the database, or
+  the proxy. A `400` whose body is Django's `Bad Request (400)` page — rather
+  than an Nginx error page or a DRF validation JSON — is `DisallowedHost`.
+- **Cause.** The instance had been stopped and started. Without an Elastic IP,
+  EC2 reassigns the public IPv4 address and the `ec2-*.compute.amazonaws.com`
+  DNS name on every start, so the `ALLOWED_HOSTS` written into
+  `/etc/dc-intern/backend.env` at deployment time no longer described the
+  address the browser was using, and `settings.py` rejected every request. The
+  frontend kept loading because Nginx serves static files without consulting
+  `ALLOWED_HOSTS` — only `/api/` broke, which is exactly why it looked like an
+  application bug.
+- **Fix.** An **Elastic IP** (`eipalloc-092f360119a68f339` → `16.192.137.239`)
+  was allocated and associated with the instance, so the address is now stable
+  across stop/start, and `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS` and
+  `CSRF_TRUSTED_ORIGINS` were updated to it, followed by
+  `sudo systemctl restart dc-intern-backend`. An Elastic IP costs nothing while
+  it is attached to a running instance, and about `$3.60`/month while it is held
+  against a *stopped* one — release it if the instance is ever retired.
+- **Also fixed, found while re-rendering the Nginx site.** The 52-character
+  EC2 DNS name does not fit Nginx's default 64-byte `server_names` hash bucket,
+  and `nginx -t` fails outright with `could not build server_names_hash`. The
+  http-level directive that fixes it cannot live in the site template, which is
+  a `server` block, so it is now `deploy/nginx/00-tuning.conf`, installed by
+  `deploy_backend.sh` before the config test.
+- **Note the drift this exposed.** `/opt/dc-intern` on the instance is on `main`
+  at `19ff8c1`, which predates the frontend Nginx template, and carries
+  uncommitted local edits to `requirements.txt`, `frontend/src/services/api.js`
+  and an untracked `frontend/.env.production`. The live site config had been
+  written by hand rather than rendered from the repository. **Merge
+  `week4-ec2-deployment` into `main` and `git pull` on the instance before the
+  next deployment**, or the deploy script will re-render a site config that
+  proxies `/` to Django and serves no React build.
+
 ### Next Step — Week 5
 
-1. Run the frontend deployment on the instance and capture the evidence.
+1. Reconcile the instance's checkout with the repository (see the Day 6 note
+   above), then re-run the deployment scripts so the live configuration is
+   reproducible from `deploy/`.
 2. Add authentication, then rate limiting on the AI endpoint — both are
    prerequisites for enabling a paid provider on a public endpoint.
 3. Add TLS, then `USE_HTTPS=True`.
 4. Enable Bedrock with a `bedrock:InvokeModel` permission scoped to the single
    model ARN, test with an invented profile, and record the first real response.
-5. Allocate an Elastic IP for a stable demonstration link.
-6. Ship application logs to CloudWatch.
+5. Ship application logs to CloudWatch.
