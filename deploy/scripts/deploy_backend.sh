@@ -8,7 +8,11 @@
 #
 #   cd /opt/dc-intern
 #   git pull
-#   SERVER_NAME=ec2-1-2-3-4.compute-1.amazonaws.com ./deploy/scripts/deploy_backend.sh
+#   SERVER_NAME='ec2-1-2-3-4.compute-1.amazonaws.com 1.2.3.4' ./deploy/scripts/deploy_backend.sh
+#
+# SERVER_NAME may list several names separated by spaces. Listing the Elastic IP
+# as well as the DNS name is what lets a browser that was given the bare IP match
+# this server block by name rather than only as the default server.
 #
 # The React frontend is deployed separately by deploy/scripts/deploy_frontend.sh,
 # which this script prompts for at the end. Set DEPLOY_FRONTEND=1 to run both in
@@ -48,6 +52,10 @@ SERVICE_SRC="${APP_ROOT}/deploy/systemd/${SERVICE_NAME}.service"
 SERVICE_DEST="/etc/systemd/system/${SERVICE_NAME}.service"
 NGINX_TEMPLATE="${APP_ROOT}/deploy/nginx/dc-intern.conf.template"
 NGINX_DEST=/etc/nginx/conf.d/dc-intern.conf
+# http-level directives that the server block in the template cannot carry.
+# Without it, a long EC2 public DNS name in server_name fails `nginx -t`.
+NGINX_TUNING_SRC="${APP_ROOT}/deploy/nginx/00-tuning.conf"
+NGINX_TUNING_DEST=/etc/nginx/conf.d/00-tuning.conf
 SERVER_NAME="${SERVER_NAME:-_}"
 # Nginx's document root for the React build. This script only ensures it exists
 # (an Nginx `root` pointing at a missing directory serves errors); the build
@@ -68,6 +76,7 @@ step 'Preflight checks'
 [[ -f ${BACKEND_DIR}/manage.py ]] || fail "${BACKEND_DIR}/manage.py not found. Is ${APP_ROOT} the repository root?"
 [[ -f ${SERVICE_SRC} ]] || fail "Missing ${SERVICE_SRC}."
 [[ -f ${NGINX_TEMPLATE} ]] || fail "Missing ${NGINX_TEMPLATE}."
+[[ -f ${NGINX_TUNING_SRC} ]] || fail "Missing ${NGINX_TUNING_SRC}."
 
 if [[ ! -r ${ENV_FILE} ]]; then
     fail "${ENV_FILE} is missing or not readable by $(id -un).
@@ -210,6 +219,9 @@ if [[ ! -f ${WEB_ROOT}/index.html ]]; then
         | sudo tee "${WEB_ROOT}/index.html" > /dev/null
     sudo chmod 644 "${WEB_ROOT}/index.html"
 fi
+
+info "Installing ${NGINX_TUNING_DEST}"
+sudo install -o root -g root -m 644 "${NGINX_TUNING_SRC}" "${NGINX_TUNING_DEST}"
 
 info "Rendering ${NGINX_DEST}"
 sed "s/SERVER_NAME_PLACEHOLDER/${SERVER_NAME}/" "${NGINX_TEMPLATE}" \
