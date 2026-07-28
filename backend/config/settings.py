@@ -246,32 +246,53 @@ if not DEBUG:
 
 
 # HTTPS-only hardening
-# Deliberately opt-in and OFF by default. Secure cookies are never sent over
-# plain HTTP, and SECURE_SSL_REDIRECT would bounce every request to a port that
-# is not listening yet — so switching these on before TLS exists does not harden
-# the Day 4 deployment, it breaks it (admin login and any cookie-authenticated
-# request would silently fail).
-#
-# Set USE_HTTPS=True in the server environment on the day TLS is terminated in
-# front of the application. No code change is needed.
+# Keep USE_HTTPS=False while the application is served over plain HTTP.
+# Change it to True only after TLS/HTTPS is correctly configured.
+USE_HTTPS = config("USE_HTTPS", default=False, cast=bool)
 
-USE_HTTPS = config('USE_HTTPS', default=False, cast=bool)
+SECURE_SSL_REDIRECT = config(
+    "SECURE_SSL_REDIRECT",
+    default=USE_HTTPS,
+    cast=bool,
+)
 
-if USE_HTTPS:
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_SSL_REDIRECT = True
-    SECURE_HSTS_SECONDS = 31536000  # 1 year
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
+SESSION_COOKIE_SECURE = config(
+    "SESSION_COOKIE_SECURE",
+    default=USE_HTTPS,
+    cast=bool,
+)
 
-SECURE_SSL_REDIRECT = config('SECURE_SSL_REDIRECT', default=False, cast=bool)
+CSRF_COOKIE_SECURE = config(
+    "CSRF_COOKIE_SECURE",
+    default=USE_HTTPS,
+    cast=bool,
+)
 
-SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=0, cast=int)
+SECURE_HSTS_SECONDS = config(
+    "SECURE_HSTS_SECONDS",
+    default=31536000 if USE_HTTPS else 0,
+    cast=int,
+)
 
-SESSION_COOKIE_SECURE = config('SESSION_COOKIE_SECURE', default=False, cast=bool)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = config(
+    "SECURE_HSTS_INCLUDE_SUBDOMAINS",
+    default=USE_HTTPS,
+    cast=bool,
+)
 
-CSRF_COOKIE_SECURE = config('CSRF_COOKIE_SECURE', default=False, cast=bool)
+SECURE_HSTS_PRELOAD = config(
+    "SECURE_HSTS_PRELOAD",
+    default=USE_HTTPS,
+    cast=bool,
+)
+
+# Reject unusually large request bodies before they reach serializers or AI code.
+# 131072 bytes = 128 KiB.
+DATA_UPLOAD_MAX_MEMORY_SIZE = config(
+    "DATA_UPLOAD_MAX_MEMORY_SIZE",
+    default=131072,
+    cast=int,
+)
 
 
 # Django REST Framework security and usage controls

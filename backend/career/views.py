@@ -132,6 +132,6 @@ class CareerInputViewSet(viewsets.ModelViewSet):
     serializer_class = CareerInputSerializer
 
 
-class RecommendationViewSet(viewsets.ModelViewSet):
+class RecommendationViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Recommendation.objects.all()
     serializer_class = RecommendationSerializer
