@@ -307,6 +307,27 @@ class NoRealAWSCallTests(TestCase):
 
         self.assertEqual(result['provider'], 'bedrock')
 
+class SecurityResponseHeaderTests(TestCase):
+    def test_health_endpoint_has_security_headers(self):
+        response = self.client.get("/api/health/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers.get("X-Content-Type-Options"),
+            "nosniff",
+        )
+        self.assertEqual(
+            response.headers.get("X-Frame-Options"),
+            "DENY",
+        )
+        self.assertEqual(
+            response.headers.get("Referrer-Policy"),
+            "same-origin",
+        )
+        self.assertEqual(
+            response.headers.get("Cross-Origin-Opener-Policy"),
+            "same-origin",
+        )
 
 
 class InputValidationTests(TestCase):

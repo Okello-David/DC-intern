@@ -88,3 +88,25 @@ To be completed during Week 5.
 ## 8. Remaining Risks
 
 To be completed after implementation.
+
+### Security Improvement 4: Privacy-Safe Logging and Response Hardening
+
+The application logging configuration was hardened to prevent verbose
+production logs and reduce the possibility of sensitive student or AWS
+information being exposed. Application logs record operational events such as
+provider failures and profile identifiers, but do not record names, resume
+content, career-input content, database passwords, AWS credentials, or complete
+AI responses.
+
+The following response-security controls were explicitly enabled:
+
+- MIME-type sniffing protection
+- Clickjacking protection
+- Same-origin referrer policy
+- Same-origin cross-origin opener policy
+- Hidden Nginx version information
+- A 128 KiB request-body limit at both Nginx and Django layers
+
+Remaining limitation: the current demonstration deployment uses HTTP. Transport
+encryption, secure cookies, HTTPS redirection, and HSTS require a domain and
+working TLS certificate before being enabled.
