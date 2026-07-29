@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError, EndpointConnectionError
 from config.database import build_database_config
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.test import TestCase, override_settings
@@ -19,6 +20,7 @@ from .services.ai_service import (
     generate_with_bedrock,
 )
 from .services.prompts import build_skill_gap_prompt
+from .throttles import SkillGapBurstThrottle, SkillGapDailyThrottle
 
 
 class HealthCheckTests(TestCase):
@@ -57,6 +59,10 @@ class ExistingEndpointsTests(TestCase):
 @override_settings(AI_PROVIDER='mock', AI_API_KEY='', AI_MODEL='mock-local')
 class SkillGapEndpointTests(TestCase):
     def setUp(self):
+        # DRF throttling stores request history in Django's cache.
+        # Clearing it prevents one test from rate-limiting another.
+        cache.clear()
+
         self.profile = StudentProfile.objects.create(
             full_name='Jane Doe',
             field_of_study='Computer Science',
@@ -76,6 +82,13 @@ class SkillGapEndpointTests(TestCase):
             input_type='Career Goal',
             content='I want to become a cloud engineer.',
         )
+
+
+
+    def tearDown(self):
+        # Ensure throttle counters do not leak into later tests.
+        cache.clear()
+        super().tearDown()
 
     def url(self, profile_id):
         return f'/api/profiles/{profile_id}/generate-skill-gap/'
@@ -146,6 +159,31 @@ class SkillGapEndpointTests(TestCase):
     def test_get_is_not_allowed(self):
         self.assertEqual(self.client.get(self.url(self.profile.pk)).status_code, 405)
 
+
+    def test_skill_gap_endpoint_is_rate_limited(self):
+        """Repeated AI requests should eventually receive HTTP 429."""
+        cache.clear()
+
+        with (
+            patch.object(
+                SkillGapBurstThrottle,
+                "get_rate",
+                return_value="2/min",
+            ),
+            patch.object(
+                SkillGapDailyThrottle,
+                "get_rate",
+                return_value="100/day",
+            ),
+        ):
+            first = self.client.post(self.url(self.profile.pk))
+            second = self.client.post(self.url(self.profile.pk))
+            third = self.client.post(self.url(self.profile.pk))
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(third.status_code, 429)
+        self.assertIn("detail", third.json())    
 
 def bedrock_response(text='Generated analysis text.', stop_reason='end_turn'):
     """A minimal, realistic Bedrock Converse response."""
@@ -268,6 +306,126 @@ class NoRealAWSCallTests(TestCase):
             result = generate_skill_gap_analysis(self.profile, [], [])
 
         self.assertEqual(result['provider'], 'bedrock')
+
+class SecurityResponseHeaderTests(TestCase):
+    def test_health_endpoint_has_security_headers(self):
+        response = self.client.get("/api/health/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers.get("X-Content-Type-Options"),
+            "nosniff",
+        )
+        self.assertEqual(
+            response.headers.get("X-Frame-Options"),
+            "DENY",
+        )
+        self.assertEqual(
+            response.headers.get("Referrer-Policy"),
+            "same-origin",
+        )
+        self.assertEqual(
+            response.headers.get("Cross-Origin-Opener-Policy"),
+            "same-origin",
+        )
+
+
+class InputValidationTests(TestCase):
+    def setUp(self):
+        self.profile = StudentProfile.objects.create(
+            full_name="Validation Student",
+            field_of_study="Software Engineering",
+            year_of_study="Year 3",
+            career_interest="Cloud Engineering",
+            internship_goal="Prepare for a cloud engineering internship",
+        )
+
+    def test_profile_text_is_trimmed(self):
+        response = self.client.post(
+            "/api/profiles/",
+            data={
+                "full_name": "  Jane Doe  ",
+                "field_of_study": "Software Engineering",
+                "year_of_study": "Year 3",
+                "career_interest": "  Backend Engineering  ",
+                "internship_goal": "  Prepare for a backend internship.  ",
+            },
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["full_name"], "Jane Doe")
+        self.assertEqual(
+            response.json()["career_interest"],
+            "Backend Engineering",
+        )
+
+    def test_whitespace_only_profile_name_is_rejected(self):
+        response = self.client.post(
+            "/api/profiles/",
+            data={
+                "full_name": "     ",
+                "field_of_study": "Software Engineering",
+                "year_of_study": "Year 3",
+                "career_interest": "Cloud Engineering",
+                "internship_goal": "Prepare for a cloud internship",
+            },
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("full_name", response.json())
+
+    def test_oversized_career_goal_is_rejected(self):
+        response = self.client.post(
+            "/api/career-inputs/",
+            data={
+                "student_profile": self.profile.pk,
+                "input_type": "Career Goal",
+                "content": "A" * 2001,
+            },
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("content", response.json())
+
+    def test_duplicate_skill_is_rejected(self):
+        payload = {
+            "student_profile": self.profile.pk,
+            "name": "Python",
+            "category": "Programming",
+            "confidence_level": "Intermediate",
+            "evidence": "Coursework",
+        }
+
+        first = self.client.post(
+            "/api/skills/",
+            data=payload,
+            content_type="application/json",
+        )
+        second = self.client.post(
+            "/api/skills/",
+            data=payload,
+            content_type="application/json",
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 400)
+        self.assertIn("name", second.json())
+
+    def test_recommendations_cannot_be_created_directly(self):
+        response = self.client.post(
+            "/api/recommendations/",
+            data={
+                "student_profile": self.profile.pk,
+                "recommendation_type": "Skill Gap Analysis",
+                "content": "A client-created fake recommendation",
+            },
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 405)
 
 
 @override_settings(**BEDROCK_SETTINGS)

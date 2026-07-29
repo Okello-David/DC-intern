@@ -12,6 +12,7 @@ from .serializers import (
     StudentProfileSerializer,
 )
 from .services.ai_service import AIServiceError, generate_skill_gap_analysis
+from .throttles import SkillGapBurstThrottle, SkillGapDailyThrottle
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,15 @@ class StudentProfileViewSet(viewsets.ModelViewSet):
     queryset = StudentProfile.objects.all()
     serializer_class = StudentProfileSerializer
 
-    @action(detail=True, methods=['post'], url_path='generate-skill-gap')
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='generate-skill-gap',
+        throttle_classes=[
+            SkillGapBurstThrottle,
+            SkillGapDailyThrottle,
+        ],
+    )
     def generate_skill_gap(self, request, pk=None):
         """POST /api/profiles/<id>/generate-skill-gap/
 
@@ -123,6 +132,6 @@ class CareerInputViewSet(viewsets.ModelViewSet):
     serializer_class = CareerInputSerializer
 
 
-class RecommendationViewSet(viewsets.ModelViewSet):
+class RecommendationViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Recommendation.objects.all()
     serializer_class = RecommendationSerializer

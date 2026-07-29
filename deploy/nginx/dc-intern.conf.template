@@ -51,7 +51,7 @@ server {
 
     # Resume text and career input are the largest things posted today. Small
     # enough to reject junk early, large enough for real input.
-    client_max_body_size 5m;
+    client_max_body_size 128k;
 
     # Do not advertise the exact Nginx version in responses.
     server_tokens off;
