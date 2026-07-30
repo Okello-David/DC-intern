@@ -1,0 +1,83 @@
+# Refresh Django's ALLOWED_HOSTS / CSRF_TRUSTED_ORIGINS for the instance's
+# CURRENT public IPv4, before the backend starts.
+#
+# The instance has no Elastic IP, so a stop/start changes its public address.
+# Django then rejects every request whose Host header carries the new address
+# with DisallowedHost -> HTTP 400. This unit removes the manual edit that used
+# to be needed after each restart.
+#
+# Install on the EC2 instance with:
+#   sudo install -m 644 /opt/dc-intern/deploy/systemd/dc-intern-runtime-host.service \
+#        /etc/systemd/system/dc-intern-runtime-host.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dc-intern-runtime-host
+#
+# deploy/scripts/deploy_backend.sh does this for you.
+# Full documentation: docs/RUNTIME_HOST_SYNC.md
+
+[Unit]
+Description=DC-Intern runtime host configuration (public IP -> ALLOWED_HOSTS)
+Documentation=file:///opt/dc-intern/docs/RUNTIME_HOST_SYNC.md
+
+# network-online, not just network: the instance metadata service answers over
+# the ENI, so a plain network.target ordering can still race the interface
+# coming up. The script also retries, which covers the rest.
+After=network-online.target
+Wants=network-online.target
+
+# The whole point of the unit. Combined with Requires= in the backend unit,
+# Gunicorn cannot start on a stale address: either this succeeds first, or the
+# backend does not start at all.
+Before=dc-intern-backend.service
+
+[Service]
+# oneshot + RemainAfterExit: the unit "stays active" after the script exits, so
+# the backend's Requires= dependency is satisfied for the rest of the boot and
+# `systemctl restart dc-intern-backend` does not re-run the sync. The address
+# only changes across a stop/start, and that is a fresh boot.
+Type=oneshot
+RemainAfterExit=yes
+
+# Root, because the script writes /etc/dc-intern/runtime-host.env as
+# root:ec2-user 0640. It reads nothing else under /etc — in particular it never
+# opens backend.env, where the secrets are.
+User=root
+Group=root
+
+ExecStart=/opt/dc-intern/deploy/scripts/sync_runtime_host.sh
+
+# The script's own retry loop is ~30s worst case; this is the hard ceiling.
+# No Restart= here: retrying is the script's job (10 attempts, 3s apart), and a
+# restarting oneshot that other units Require= is a confusing thing to debug.
+# If it has failed after all that, the instance needs a human, not another loop.
+TimeoutStartSec=120
+
+# Everything it prints (a public IP, a public DNS name, a private IP) is safe
+# for the journal:
+#   sudo journalctl -u dc-intern-runtime-host -b
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dc-intern-runtime-host
+
+# Hardening. It needs to write exactly one directory and talk to the
+# link-local metadata address, nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+# `full` mounts /usr, /boot AND /etc read-only, so the one directory this unit
+# has to write needs an explicit exception. The leading `-` means "ignore it if
+# it does not exist", so a fresh instance without /etc/dc-intern still starts
+# the unit and gets the script's own clear error instead of an obscure
+# mount-namespace failure from systemd.
+ProtectSystem=full
+ReadWritePaths=-/etc/dc-intern
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# AF_NETLINK is included because glibc's resolver uses it for source-address
+# selection even when the destination is a literal IP, as it is here.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError, EndpointConnectionError
 from config.database import build_database_config
+from config.hosts import DEFAULT_DEBUG_HOSTS, parse_hosts, parse_origins
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
@@ -908,3 +909,259 @@ class CheckDatabaseCommandTests(TestCase):
         self.assertNotIn('not-a-real-password', message)
         self.assertIn('***', message)
         self.assertIn('security group', message)
+
+
+class AllowedHostsParsingTests(TestCase):
+    """`ALLOWED_HOSTS` comes from an environment variable that, on EC2, is
+    written by a shell script at boot. These are pure parsing tests — no
+    network, no metadata service, no AWS.
+    """
+
+    def test_a_single_host_is_parsed(self):
+        self.assertEqual(parse_hosts('203.0.113.10'), ['203.0.113.10'])
+
+    def test_comma_separated_hosts_are_split(self):
+        hosts = parse_hosts('203.0.113.10,localhost')
+
+        self.assertEqual(hosts, ['203.0.113.10', 'localhost'])
+
+    def test_localhost_and_an_ipv4_survive_whitespace_and_blanks(self):
+        """The shape a hand-edited environment file actually has."""
+        hosts = parse_hosts('  203.0.113.10 , localhost ,, 127.0.0.1 ,')
+
+        self.assertEqual(hosts, ['203.0.113.10', 'localhost', '127.0.0.1'])
+
+    def test_duplicates_are_removed_and_order_is_kept(self):
+        hosts = parse_hosts('localhost,203.0.113.10,localhost')
+
+        self.assertEqual(hosts, ['localhost', '203.0.113.10'])
+
+    def test_the_full_generated_value_parses_as_expected(self):
+        """Exactly what deploy/scripts/sync_runtime_host.sh writes."""
+        generated = (
+            '203.0.113.10,'
+            'ec2-203-0-113-10.eu-north-1.compute.amazonaws.com,'
+            '172.31.20.5,127.0.0.1,localhost'
+        )
+
+        hosts = parse_hosts(generated)
+
+        self.assertEqual(hosts[0], '203.0.113.10')
+        self.assertIn('ec2-203-0-113-10.eu-north-1.compute.amazonaws.com', hosts)
+        self.assertIn('127.0.0.1', hosts)
+        self.assertIn('localhost', hosts)
+        self.assertEqual(len(hosts), 5)
+
+    def test_a_wildcard_is_refused(self):
+        """`ALLOWED_HOSTS = ['*']` disables host validation entirely."""
+        for value in ('*', '203.0.113.10,*', '*.example.com'):
+            with self.subTest(value=value):
+                with self.assertRaises(ImproperlyConfigured):
+                    parse_hosts(value)
+
+    def test_a_scheme_or_path_is_refused(self):
+        for value in ('http://203.0.113.10', '203.0.113.10/api'):
+            with self.subTest(value=value):
+                with self.assertRaises(ImproperlyConfigured):
+                    parse_hosts(value)
+
+    def test_a_port_is_refused(self):
+        """Django strips the port before matching, so a port here never matches."""
+        with self.assertRaises(ImproperlyConfigured):
+            parse_hosts('203.0.113.10:8000')
+
+    def test_an_ipv6_literal_is_allowed(self):
+        self.assertEqual(parse_hosts('[::1]'), ['[::1]'])
+
+    def test_an_empty_value_in_production_fails_loudly(self):
+        """The regression this whole change is about.
+
+        Silently defaulting to localhost meant the service started, looked
+        healthy from the instance, and returned 400 to every real visitor.
+        """
+        for value in ('', '   ', ',,', None):
+            with self.subTest(value=value):
+                with self.assertRaises(ImproperlyConfigured):
+                    parse_hosts(value, debug=False)
+
+    def test_the_production_error_names_the_variable_and_the_fix(self):
+        with self.assertRaises(ImproperlyConfigured) as caught:
+            parse_hosts('', debug=False)
+
+        message = str(caught.exception)
+        self.assertIn('ALLOWED_HOSTS', message)
+        self.assertIn('runtime-host.env', message)
+
+    def test_an_empty_value_in_development_falls_back_to_localhost(self):
+        hosts = parse_hosts('', debug=True)
+
+        self.assertEqual(hosts, list(DEFAULT_DEBUG_HOSTS))
+        self.assertIn('localhost', hosts)
+        self.assertIn('127.0.0.1', hosts)
+
+
+class CsrfTrustedOriginsParsingTests(TestCase):
+    def test_origins_keep_their_scheme(self):
+        origins = parse_origins('http://203.0.113.10,https://careers.example.com')
+
+        self.assertEqual(
+            origins,
+            ['http://203.0.113.10', 'https://careers.example.com'],
+        )
+
+    def test_whitespace_blanks_and_duplicates_are_cleaned_up(self):
+        origins = parse_origins(' http://203.0.113.10 ,, http://203.0.113.10 ')
+
+        self.assertEqual(origins, ['http://203.0.113.10'])
+
+    def test_an_empty_value_is_allowed(self):
+        """Unlike ALLOWED_HOSTS: same-origin requests need no entry here."""
+        self.assertEqual(parse_origins(''), [])
+
+    def test_an_origin_without_a_scheme_is_refused(self):
+        """Django compares the Origin header, which always has a scheme."""
+        with self.assertRaises(ImproperlyConfigured):
+            parse_origins('203.0.113.10')
+
+    def test_a_wildcard_origin_is_refused(self):
+        with self.assertRaises(ImproperlyConfigured):
+            parse_origins('http://*')
+
+    def test_a_trailing_slash_is_normalised_away(self):
+        self.assertEqual(parse_origins('http://203.0.113.10/'), ['http://203.0.113.10'])
+
+    def test_an_origin_with_a_path_is_refused(self):
+        with self.assertRaises(ImproperlyConfigured):
+            parse_origins('http://203.0.113.10/api')
+
+
+# The public IPv4 a stopped-and-started instance might come back with, and the
+# one it had before. Documentation-range addresses (RFC 5737) — no real host.
+CURRENT_PUBLIC_IP = '203.0.113.10'
+PREVIOUS_PUBLIC_IP = '198.51.100.25'
+
+
+@override_settings(ALLOWED_HOSTS=[CURRENT_PUBLIC_IP, '127.0.0.1', 'localhost'])
+class HostHeaderEnforcementTests(TestCase):
+    """The reported production failure, reproduced and pinned down.
+
+    Both "Could not load existing profiles" (a GET) and "Could not save
+    profile" (a POST) returned 400 after an EC2 restart. That is Django's
+    DisallowedHost: it is a SuspiciousOperation, so it becomes a 400 for every
+    method — which is exactly why the two symptoms appeared together, and why
+    neither CSRF (403) nor serializer validation (400 on POST only) explains
+    them.
+    """
+
+    VALID_PROFILE = {
+        'full_name': 'Jane Doe',
+        'field_of_study': 'Computer Science',
+        'year_of_study': 'Year 3',
+        'career_interest': 'Cloud Engineering',
+        'internship_goal': 'A cloud engineering internship using AWS',
+    }
+
+    def test_get_profiles_succeeds_for_the_current_public_ip(self):
+        response = self.client.get('/api/profiles/', HTTP_HOST=CURRENT_PUBLIC_IP)
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_post_profiles_succeeds_for_the_current_public_ip(self):
+        response = self.client.post(
+            '/api/profiles/',
+            data=self.VALID_PROFILE,
+            content_type='application/json',
+            HTTP_HOST=CURRENT_PUBLIC_IP,
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(StudentProfile.objects.count(), 1)
+
+    def test_localhost_still_works_for_on_instance_smoke_tests(self):
+        """deploy_backend.sh curls 127.0.0.1; without this it would 400."""
+        for host in ('127.0.0.1', 'localhost'):
+            with self.subTest(host=host):
+                response = self.client.get('/api/health/', HTTP_HOST=host)
+                self.assertEqual(response.status_code, 200)
+
+    def test_get_is_rejected_for_a_stale_public_ip(self):
+        """The bug: the address the instance had before the last stop/start."""
+        response = self.client.get('/api/profiles/', HTTP_HOST=PREVIOUS_PUBLIC_IP)
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_post_is_rejected_for_a_stale_public_ip(self):
+        response = self.client.post(
+            '/api/profiles/',
+            data=self.VALID_PROFILE,
+            content_type='application/json',
+            HTTP_HOST=PREVIOUS_PUBLIC_IP,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(StudentProfile.objects.count(), 0)
+
+    def test_an_arbitrary_untrusted_host_is_rejected(self):
+        response = self.client.get(
+            '/api/profiles/',
+            HTTP_HOST='attacker.example.com',
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_serializer_validation_still_returns_400_on_a_trusted_host(self):
+        """Fixing the host problem must not make every 400 disappear.
+
+        A trusted host with invalid data is still a 400 — but a DRF field-error
+        body, not a DisallowedHost, which is the difference the frontend's
+        error handler surfaces to the student.
+        """
+        response = self.client.post(
+            '/api/profiles/',
+            data={'full_name': '', 'career_interest': '', 'internship_goal': ''},
+            content_type='application/json',
+            HTTP_HOST=CURRENT_PUBLIC_IP,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('full_name', response.json())
+        self.assertEqual(StudentProfile.objects.count(), 0)
+
+    def test_host_validation_is_not_disabled_by_a_wildcard(self):
+        """A belt-and-braces check on the deployed settings themselves."""
+        from django.conf import settings
+
+        self.assertNotIn('*', settings.ALLOWED_HOSTS)
+
+
+class ProxiedHostHeaderTests(TestCase):
+    """Nginx sets X-Forwarded-Host, and DEBUG=False turns on
+    USE_X_FORWARDED_HOST, so that header is what Django validates in
+    production. It must be subject to exactly the same list.
+    """
+
+    @override_settings(
+        ALLOWED_HOSTS=[CURRENT_PUBLIC_IP, '127.0.0.1'],
+        USE_X_FORWARDED_HOST=True,
+    )
+    def test_forwarded_host_is_accepted_when_allowed(self):
+        response = self.client.get(
+            '/api/profiles/',
+            HTTP_HOST='127.0.0.1',
+            HTTP_X_FORWARDED_HOST=CURRENT_PUBLIC_IP,
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+    @override_settings(
+        ALLOWED_HOSTS=[CURRENT_PUBLIC_IP, '127.0.0.1'],
+        USE_X_FORWARDED_HOST=True,
+    )
+    def test_forwarded_host_is_rejected_when_not_allowed(self):
+        response = self.client.get(
+            '/api/profiles/',
+            HTTP_HOST='127.0.0.1',
+            HTTP_X_FORWARDED_HOST=PREVIOUS_PUBLIC_IP,
+        )
+
+        self.assertEqual(response.status_code, 400)

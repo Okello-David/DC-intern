@@ -93,7 +93,7 @@ it becomes mandatory on deployment.
 |---|---|---|
 | `DEBUG` | Django debug mode. Must be `False` in deployment. | `True` |
 | `SECRET_KEY` | Django signing key. | dev-only placeholder (allowed only while `DEBUG=True`) |
-| `ALLOWED_HOSTS` | Comma-separated hostnames Django will serve. | `127.0.0.1,localhost` |
+| `ALLOWED_HOSTS` | Comma-separated hostnames Django will serve, no scheme and no port. Wildcards are rejected. On EC2 this is generated at every boot from the instance's current public IP — see [`docs/RUNTIME_HOST_SYNC.md`](../docs/RUNTIME_HOST_SYNC.md). | `127.0.0.1,localhost` **while `DEBUG=True`**; with `DEBUG=False` an empty value is a startup error |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated frontend origins allowed to call the API. | `http://localhost:5173,http://127.0.0.1:5173` |
 | `AI_PROVIDER` | AI implementation to use: `mock` (no network call) or `bedrock` (Amazon Bedrock). | `mock` |
 | `AI_MODEL` | Model id passed to the provider. Production plan: `amazon.nova-micro-v1:0`. | `mock-local` |
@@ -108,7 +108,7 @@ it becomes mandatory on deployment.
 | `DB_PASSWORD` | PostgreSQL password. **Secret** — server environment only. | *(unused locally)* |
 | `DB_PORT` | PostgreSQL port. | `5432` |
 | `DB_SSLMODE` | libpq SSL mode for the RDS connection. | `require` |
-| `CSRF_TRUSTED_ORIGINS` | Origins allowed to send unsafe requests, **with scheme**. Needed once the site is reached by hostname. | *(empty)* |
+| `CSRF_TRUSTED_ORIGINS` | Origins allowed to send unsafe requests, **with scheme**. Needed once the site is reached by hostname. Generated alongside `ALLOWED_HOSTS` on EC2. | *(empty)* |
 | `USE_HTTPS` | Turns on secure cookies, HTTPS redirect, and HSTS. Leave `False` until TLS exists. | `False` |
 
 Two safety behaviours are built in:

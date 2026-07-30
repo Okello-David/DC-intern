@@ -192,7 +192,17 @@ Week 4 documentation:
 [`WEEK4_DEPLOYMENT_NOTES.md`](docs/WEEK4_DEPLOYMENT_NOTES.md) (architecture, deployment, checklists) ·
 [`AI_PROMPT_DOCUMENTATION.md`](docs/AI_PROMPT_DOCUMENTATION.md) (prompt, safety, privacy) ·
 [`WEEK4_AI_AND_DEPLOYMENT.md`](docs/WEEK4_AI_AND_DEPLOYMENT.md) (design write-up) ·
-[`WEEK4_DAY4_DEPLOYMENT_REPORT.md`](docs/WEEK4_DAY4_DEPLOYMENT_REPORT.md) (AWS verification evidence)
+[`WEEK4_DAY4_DEPLOYMENT_REPORT.md`](docs/WEEK4_DAY4_DEPLOYMENT_REPORT.md) (AWS verification evidence) ·
+[`RUNTIME_HOST_SYNC.md`](docs/RUNTIME_HOST_SYNC.md) (why the API returned 400 after every EC2 restart, and the automatic fix)
+
+**`ALLOWED_HOSTS` is no longer edited by hand.** Twice the whole API returned
+`400` to every request while the page still loaded — once because a stop/start
+changed the public IP, once because a manual edit left a placeholder in that
+line. Both were Django `DisallowedHost`. A boot-time systemd unit now reads the
+current address from the instance metadata service (IMDSv2) and writes it to a
+drop-in environment file before Django starts, and the backend refuses to start
+rather than run on a stale address. Details, install, verification and rollback:
+[`docs/RUNTIME_HOST_SYNC.md`](docs/RUNTIME_HOST_SYNC.md).
 
 ### Day 1 — AWS account prepared safely
 

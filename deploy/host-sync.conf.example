@@ -1,0 +1,32 @@
+# Optional operator overrides for deploy/scripts/sync_runtime_host.sh.
+#
+# Install on the EC2 instance ONLY if you need one of the settings below:
+#
+#   sudo install -o root -g ec2-user -m 640 \
+#        /opt/dc-intern/deploy/host-sync.conf.example \
+#        /etc/dc-intern/host-sync.conf
+#   sudo nano /etc/dc-intern/host-sync.conf
+#
+# The sync script works with no config file at all — this exists for the cases
+# the instance metadata service cannot know about.
+#
+# It is PARSED, not sourced: `KEY=value`, one per line, no shell expansion, no
+# command substitution. It holds no secret and must never be given one.
+
+# Extra hostnames to keep in ALLOWED_HOSTS across reboots, comma separated, no
+# scheme. The place to put a domain name once DNS points at the instance.
+#EXTRA_ALLOWED_HOSTS=careers.example.com,www.careers.example.com
+
+# The same names as origins, with scheme. Needed for the admin site and any
+# unsafe request arriving through that name.
+#EXTRA_CSRF_TRUSTED_ORIGINS=https://careers.example.com
+
+# Scheme used for the auto-generated origins. Leave unset (http) while the site
+# is HTTP-only; switch to https on the same day USE_HTTPS=True is set in
+# /etc/dc-intern/backend.env and a certificate is actually installed.
+#RUNTIME_HOST_SCHEME=http
+
+# Set to 1 only for an instance that intentionally has no public IPv4 (behind a
+# load balancer, or private-only). Without it, a missing public IP is a hard
+# failure and the backend is held back rather than started on a stale address.
+#ALLOW_MISSING_PUBLIC_IP=0

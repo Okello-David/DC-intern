@@ -16,6 +16,19 @@ Documentation=https://docs.gunicorn.org/en/stable/deploy.html
 After=network-online.target
 Wants=network-online.target
 
+# The instance's public IP changes on every stop/start, and Django rejects a
+# Host it does not know with a 400. dc-intern-runtime-host.service reads the
+# current address from the instance metadata service and writes it to the
+# drop-in loaded below.
+#
+# Requires=, not Wants=: if the address cannot be determined, Gunicorn must NOT
+# start, because it would start with the previous boot's address and answer 400
+# to every visitor while looking perfectly healthy from inside the instance.
+# A unit that refuses to start is visible; a service that 400s is not.
+#   sudo journalctl -u dc-intern-runtime-host -b     <- says why, if it happens
+Requires=dc-intern-runtime-host.service
+After=dc-intern-runtime-host.service
+
 [Service]
 # Gunicorn signals readiness to systemd itself, so `systemctl start` only
 # returns once workers are actually accepting connections. If a Gunicorn
@@ -28,10 +41,25 @@ Group=ec2-user
 WorkingDirectory=/opt/dc-intern/backend
 
 # All configuration and every secret comes from this file: DEBUG, SECRET_KEY,
-# ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, CSRF_TRUSTED_ORIGINS, the DB_* values and
-# the AI_* values. systemd reads it as root before dropping to ec2-user, so it
-# can stay tightly permissioned (root:ec2-user 0640). It is NEVER in the repo.
+# CORS_ALLOWED_ORIGINS, the DB_* values and the AI_* values. systemd reads it as
+# root before dropping to ec2-user, so it can stay tightly permissioned
+# (root:ec2-user 0640). It is NEVER in the repo, and no script writes to it.
 EnvironmentFile=/etc/dc-intern/backend.env
+
+# ALLOWED_HOSTS and CSRF_TRUSTED_ORIGINS only, regenerated at every boot by
+# dc-intern-runtime-host.service from the instance metadata service.
+#
+# Two things make this ordering matter:
+#   * systemd applies EnvironmentFile directives in order, and a later file
+#     overrides an earlier one, so these two values win over anything left in
+#     backend.env. That is what makes the automation authoritative.
+#   * Keeping them in a separate file means the automation never has to open,
+#     parse or rewrite the file holding SECRET_KEY and DB_PASSWORD.
+#
+# The leading `-` means "continue if it is missing", so a fresh instance that
+# has not run the sync yet still starts and fails with Django's own clear
+# "ALLOWED_HOSTS is empty and DEBUG is False" error rather than a systemd one.
+EnvironmentFile=-/etc/dc-intern/runtime-host.env
 
 ExecStart=/opt/dc-intern/backend/venv/bin/gunicorn \
     --workers 2 \

@@ -131,15 +131,24 @@ SERVER_NAME=<public-dns-name> DEPLOY_FRONTEND=1 ./deploy/scripts/deploy_backend.
 ```
 
 The script creates/reuses the virtualenv on Python 3.12, installs
-`requirements.txt` (now including `boto3`), runs `check`, `check --deploy`,
-`check_database`, `migrate`, and `collectstatic`, installs and restarts the
-systemd unit, creates `/var/www/dc-intern` with a holding page if the frontend
-has not been published yet, renders and validates the Nginx site, restarts
-Nginx, and smoke-tests Gunicorn directly, then through Nginx.
+`requirements.txt` (now including `boto3`), installs and runs
+`dc-intern-runtime-host.service` so `ALLOWED_HOSTS` matches the instance's
+current public IP, runs `check`, `check --deploy`, `check_database`, `migrate`,
+and `collectstatic`, installs and restarts the backend systemd unit, creates
+`/var/www/dc-intern` with a holding page if the frontend has not been published
+yet, renders and validates the Nginx site, restarts Nginx, and smoke-tests
+Gunicorn directly, then through Nginx.
 
 It never creates, fetches, edits, or prints `/etc/dc-intern/backend.env`; it
 only verifies with `grep -q` that the required keys exist. `set -x` must never
-be enabled in it.
+be enabled in it — nor in the two scripts added alongside it.
+
+After a stop/start, no manual step is needed at all: the host sync runs at boot.
+To confirm, run the verification script rather than editing anything:
+
+```bash
+/opt/dc-intern/deploy/scripts/verify_deployment.sh
+```
 
 ## 5. Database connection
 
@@ -190,16 +199,24 @@ against the real service.**
 
 ## 7. Environment variables
 
-All in `/etc/dc-intern/backend.env` (`root:ec2-user`, `0640`), outside the
-repository. Template: `deploy/backend.env.example`.
+Two files, both outside the repository:
+
+* `/etc/dc-intern/backend.env` (`root:ec2-user`, `0640`) — everything below,
+  hand-managed, holds the secrets. Template: `deploy/backend.env.example`.
+* `/etc/dc-intern/runtime-host.env` (`root:ec2-user`, `0640`) — **only**
+  `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS`, regenerated from the instance
+  metadata service at every boot by `dc-intern-runtime-host.service`. systemd
+  loads it after `backend.env`, so it wins. Holds no secret by design; no
+  automation ever writes to `backend.env`. See
+  [`RUNTIME_HOST_SYNC.md`](RUNTIME_HOST_SYNC.md).
 
 | Variable | Purpose | Secret |
 |---|---|---|
 | `DEBUG` | Must be `False` in any deployment | No |
 | `SECRET_KEY` | Django signing key | **Yes** |
-| `ALLOWED_HOSTS` | Hostnames Django will serve (no scheme) | No |
+| `ALLOWED_HOSTS` | Hostnames Django will serve (no scheme). **Automatic** — in `runtime-host.env`, not here | No |
 | `CORS_ALLOWED_ORIGINS` | Browser origins allowed to call the API | No |
-| `CSRF_TRUSTED_ORIGINS` | Origins allowed to send unsafe requests (with scheme) | No |
+| `CSRF_TRUSTED_ORIGINS` | Origins allowed to send unsafe requests (with scheme). **Automatic**, as above | No |
 | `USE_HTTPS` | Gates secure cookies, HTTPS redirect, HSTS. `False` until TLS exists | No |
 | `DB_NAME` / `DB_USER` / `DB_HOST` / `DB_PORT` / `DB_SSLMODE` | PostgreSQL connection | No |
 | `DB_PASSWORD` | Database password, from Parameter Store | **Yes** |
@@ -256,11 +273,27 @@ regardless of what the security group allows.
 
 ## 10. Verification checklist
 
-Run on the instance in this order; each step isolates one layer, so a failure
-tells you *where* the problem is.
+Most of this is now one command:
+
+```bash
+/opt/dc-intern/deploy/scripts/verify_deployment.sh
+```
+
+It checks both systemd units, `nginx -t`, that the running backend process has
+the current public IP in `ALLOWED_HOSTS` (without printing any value), then
+`GET /api/health/`, `GET /api/profiles/`, `POST /api/profiles/` with fake data
+followed by a `DELETE` of that record, an invalid POST that must still return
+`400`, the frontend, and that the published bundle contains no localhost or IP
+API address. Every request is addressed by the **public IP**, not `127.0.0.1` —
+curling loopback would have passed happily throughout the outage this fixes.
+
+The manual list below still applies for anything the script cannot see (a real
+browser, the AI feature). Run it on the instance in this order; each step
+isolates one layer, so a failure tells you *where* the problem is.
 
 | # | Check | Expected |
 |---|---|---|
+| 0 | `sudo systemctl status dc-intern-runtime-host` | `active (exited)` — the boot-time host sync succeeded |
 | 1 | `sudo systemctl status dc-intern-backend` | `active (running)` |
 | 2 | `python manage.py check_database` | `postgresql`, `SSL mode: require`, `OK` |
 | 3 | `curl http://127.0.0.1:8000/api/health/` | JSON — Gunicorn works |
@@ -278,6 +311,7 @@ tells you *where* the problem is.
 | 15 | `sudo journalctl -u dc-intern-backend -n 50` | No tracebacks, **no secrets**, no prompt text |
 | 16 | Stop Gunicorn, reload the page | The React app still loads (static), API calls show a readable error — no traceback |
 | 17 | Reboot the instance, repeat 4 and 5 | Both still work |
+| 18 | **Stop and start** the instance (new public IP), then `verify_deployment.sh` | Everything passes with **no manual edit** — this is the acceptance test for [`RUNTIME_HOST_SYNC.md`](RUNTIME_HOST_SYNC.md) |
 
 With `AI_PROVIDER=bedrock`, additionally: response `provider` reads `bedrock`
 and `fallback_used` is `false`; if it reads `mock`, the fallback fired and the
@@ -294,8 +328,9 @@ and `fallback_used` is `false`; if it reads `mock`, the fallback fired and the
 | CORS error in the browser | The frontend is not on the same origin as the API | With this Nginx site there should be no cross-origin call at all — check the built base URL first |
 | `502 Bad Gateway` on `/api/` only | Gunicorn is down; static files still serve | `sudo systemctl status dc-intern-backend`, `journalctl -u dc-intern-backend -n 50` |
 | `504` on the skill-gap endpoint | AI call slower than a timeout | `proxy_read_timeout` (120s) and Gunicorn's `--timeout` (60s) — the tighter one wins |
-| `400 Bad Request` / `DisallowedHost` | Hostname not in `ALLOWED_HOSTS` | Add it, restart the service |
-| CSRF failure in the admin | Hostname missing from `CSRF_TRUSTED_ORIGINS` (needs the scheme) | Add `http://<host>`, restart |
+| `400 Bad Request` / `DisallowedHost` on **every** endpoint after a restart | The public IP changed and `ALLOWED_HOSTS` was not updated | Should no longer happen: `sudo journalctl -u dc-intern-runtime-host -b` says whether the automatic sync ran. See [`RUNTIME_HOST_SYNC.md`](RUNTIME_HOST_SYNC.md) |
+| `dc-intern-backend` refuses to start, `dc-intern-runtime-host` failed | No public IPv4 could be detected. Deliberate: the backend is held back rather than started on a stale address | `sudo journalctl -u dc-intern-runtime-host -b`; `sudo /opt/dc-intern/deploy/scripts/sync_runtime_host.sh --check` |
+| CSRF failure in the admin through a **domain name** | The domain is not in `CSRF_TRUSTED_ORIGINS`, and IMDS cannot know about it | Add `EXTRA_CSRF_TRUSTED_ORIGINS=https://<domain>` to `/etc/dc-intern/host-sync.conf`, then restart both units |
 | Admin has no styling | `collectstatic` not run, or Nginx cannot traverse to it | `sudo chmod o+rx /opt/dc-intern /opt/dc-intern/backend` |
 | `npm ci` fails on the instance | Node older than 20, or lock file out of sync | `node --version`; fix the lock file in git, do not switch to `npm install` |
 | Analysis always says `fallback_used: true` with Bedrock configured | Model access not enabled, or the role lacks `bedrock:InvokeModel` | Read the `notes` entry; check the journal for the logged error code |
@@ -336,8 +371,11 @@ CloudFront for this week.
   permission, and a real request do not.
 - **Frontend deployment scripts have not been run on the instance.** They are
   syntax-checked, and the build they perform has been run locally.
-- **No Elastic IP**, so the public address changes on stop/start. The build no
-  longer depends on it, but the shareable link and `ALLOWED_HOSTS` still do.
+- **An Elastic IP is attached** (allocated 2026-07-24), so the public address is
+  now stable across a stop/start, and `ALLOWED_HOSTS` is regenerated at boot
+  regardless by `dc-intern-runtime-host.service`
+  ([`RUNTIME_HOST_SYNC.md`](RUNTIME_HOST_SYNC.md)). What is still missing is a
+  **domain name and TLS** — the link is a bare IP over plain HTTP.
 - **Single instance, single AZ, no load balancer**; RDS is not Multi-AZ. Any
   instance failure is a full outage.
 - **No CloudWatch log shipping.** Logs live in the instance journal and die with

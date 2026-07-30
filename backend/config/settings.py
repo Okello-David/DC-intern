@@ -16,6 +16,7 @@ from decouple import Csv, config
 from django.core.exceptions import ImproperlyConfigured
 
 from .database import build_database_config
+from .hosts import parse_hosts, parse_origins
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -39,7 +40,21 @@ if not SECRET_KEY:
         'SECRET_KEY environment variable is required when DEBUG is False.'
     )
 
-ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='127.0.0.1,localhost', cast=Csv())
+# Hostnames this server answers to. Comma-separated, no scheme, no port.
+#
+# Parsed by config/hosts.py rather than a bare Csv() so that three things are
+# guaranteed rather than hoped for: no wildcard can be configured, malformed
+# entries are named at startup, and an empty value in production is a hard
+# failure instead of a silent fall back to localhost-only — which would answer
+# 400 to every real visitor while looking perfectly healthy from the instance.
+#
+# On EC2 the value comes from /etc/dc-intern/runtime-host.env, regenerated from
+# the instance metadata service at every boot, so a new public IP after a
+# stop/start needs no manual edit. See docs/RUNTIME_HOST_SYNC.md.
+ALLOWED_HOSTS = parse_hosts(
+    config('ALLOWED_HOSTS', default=''),
+    debug=DEBUG,
+)
 
 
 # Application definition
@@ -170,11 +185,14 @@ CORS_ALLOWED_ORIGINS = config(
 # CSRF
 # Django checks the Origin header on unsafe requests against this list. It is
 # needed once the site is reached through a hostname other than 127.0.0.1 — for
-# example the EC2 public DNS name, or a domain later. Entries must include the
-# scheme, e.g. `http://ec2-1-2-3-4.compute.amazonaws.com`.
+# example the EC2 public IP or DNS name, or a domain later. Entries must include
+# the scheme, e.g. `http://ec2-1-2-3-4.compute.amazonaws.com`.
 # Empty locally: Django trusts same-origin requests from ALLOWED_HOSTS anyway.
+#
+# Like ALLOWED_HOSTS, this is written by deploy/scripts/sync_runtime_host.sh on
+# EC2 and validated by config/hosts.py (scheme required, no wildcard, no path).
 
-CSRF_TRUSTED_ORIGINS = config('CSRF_TRUSTED_ORIGINS', default='', cast=Csv())
+CSRF_TRUSTED_ORIGINS = parse_origins(config('CSRF_TRUSTED_ORIGINS', default=''))
 
 
 # AI provider

@@ -43,9 +43,16 @@ VENV_DIR="${BACKEND_DIR}/venv"
 PYTHON_BIN="${PYTHON_BIN:-python3.12}"
 MIN_PYTHON='3.12'
 ENV_FILE="${ENV_FILE:-/etc/dc-intern/backend.env}"
+# ALLOWED_HOSTS and CSRF_TRUSTED_ORIGINS live here, written from the instance
+# metadata service by the runtime-host unit below. See docs/RUNTIME_HOST_SYNC.md.
+RUNTIME_HOST_FILE="${RUNTIME_HOST_FILE:-/etc/dc-intern/runtime-host.env}"
 SERVICE_NAME=dc-intern-backend
 SERVICE_SRC="${APP_ROOT}/deploy/systemd/${SERVICE_NAME}.service"
 SERVICE_DEST="/etc/systemd/system/${SERVICE_NAME}.service"
+HOST_SYNC_NAME=dc-intern-runtime-host
+HOST_SYNC_SRC="${APP_ROOT}/deploy/systemd/${HOST_SYNC_NAME}.service"
+HOST_SYNC_DEST="/etc/systemd/system/${HOST_SYNC_NAME}.service"
+HOST_SYNC_SCRIPT="${APP_ROOT}/deploy/scripts/sync_runtime_host.sh"
 NGINX_TEMPLATE="${APP_ROOT}/deploy/nginx/dc-intern.conf.template"
 NGINX_DEST=/etc/nginx/conf.d/dc-intern.conf
 SERVER_NAME="${SERVER_NAME:-_}"
@@ -67,6 +74,8 @@ step 'Preflight checks'
 [[ -d ${BACKEND_DIR} ]] || fail "${BACKEND_DIR} not found. Clone the repository to ${APP_ROOT} first."
 [[ -f ${BACKEND_DIR}/manage.py ]] || fail "${BACKEND_DIR}/manage.py not found. Is ${APP_ROOT} the repository root?"
 [[ -f ${SERVICE_SRC} ]] || fail "Missing ${SERVICE_SRC}."
+[[ -f ${HOST_SYNC_SRC} ]] || fail "Missing ${HOST_SYNC_SRC}."
+[[ -x ${HOST_SYNC_SCRIPT} ]] || fail "Missing or non-executable ${HOST_SYNC_SCRIPT}. (chmod +x it and commit the mode.)"
 [[ -f ${NGINX_TEMPLATE} ]] || fail "Missing ${NGINX_TEMPLATE}."
 
 if [[ ! -r ${ENV_FILE} ]]; then
@@ -77,12 +86,30 @@ if [[ ! -r ${ENV_FILE} ]]; then
 fi
 
 # Confirm the required keys are present WITHOUT printing any value.
+#
+# ALLOWED_HOSTS and CSRF_TRUSTED_ORIGINS are deliberately NOT in this list any
+# more: they belong to ${RUNTIME_HOST_FILE}, which the runtime-host unit
+# generates from the instance metadata service. A value left behind in
+# ${ENV_FILE} is harmless (the drop-in is loaded after it and wins) but is worth
+# pointing out, because it will look authoritative to the next person reading it.
 missing_keys=()
-for key in DEBUG SECRET_KEY ALLOWED_HOSTS DB_NAME DB_USER DB_PASSWORD DB_HOST; do
+for key in DEBUG SECRET_KEY DB_NAME DB_USER DB_PASSWORD DB_HOST; do
     grep -qE "^[[:space:]]*${key}=" "${ENV_FILE}" || missing_keys+=("${key}")
 done
 if (( ${#missing_keys[@]} > 0 )); then
     fail "${ENV_FILE} is missing these keys: ${missing_keys[*]}"
+fi
+
+stale_host_keys=()
+for key in ALLOWED_HOSTS CSRF_TRUSTED_ORIGINS; do
+    if grep -qE "^[[:space:]]*${key}=" "${ENV_FILE}"; then
+        stale_host_keys+=("${key}")
+    fi
+done
+if (( ${#stale_host_keys[@]} > 0 )); then
+    info "Note: ${ENV_FILE} still sets ${stale_host_keys[*]}. These are now managed"
+    info "      automatically in ${RUNTIME_HOST_FILE} and override the values there."
+    info "      Comment them out to avoid confusion (see docs/RUNTIME_HOST_SYNC.md)."
 fi
 
 # Optional keys: Django has a safe default for each (AI_PROVIDER falls back to
@@ -137,23 +164,64 @@ info "Installing requirements"
 "${VENV_DIR}/bin/pip" install --quiet --requirement "${BACKEND_DIR}/requirements.txt"
 info "$("${VENV_DIR}/bin/python" --version), $("${VENV_DIR}/bin/gunicorn" --version)"
 
-# --------------------------------------------------------------------------
-step 'Django checks and database'
-# --------------------------------------------------------------------------
-
 # Run a manage.py command with the environment file loaded. `set -a` exports
 # everything sourced; it happens inside a subshell so nothing leaks into the
 # rest of this script, and no value is ever echoed.
+#
+# The runtime-host drop-in is sourced second, in the same order systemd loads
+# it, so `manage.py check` sees exactly the ALLOWED_HOSTS Gunicorn will get. If
+# it is missing (first deployment, before the sync unit has run), Django's own
+# error explains what to do.
 manage() {
     (
         set -a
         # shellcheck disable=SC1090
         source "${ENV_FILE}"
+        if [[ -r ${RUNTIME_HOST_FILE} ]]; then
+            # shellcheck disable=SC1090
+            source "${RUNTIME_HOST_FILE}"
+        fi
         set +a
         cd "${BACKEND_DIR}"
         exec "${VENV_DIR}/bin/python" manage.py "$@"
     )
 }
+
+# --------------------------------------------------------------------------
+step 'Runtime host configuration'
+# --------------------------------------------------------------------------
+# Must happen BEFORE the Django checks below: without it, ALLOWED_HOSTS may be
+# empty or hold the previous boot's public IP, and `manage.py check` would be
+# validating a configuration Gunicorn is not going to run with.
+
+info "Installing ${HOST_SYNC_DEST}"
+sudo install -o root -g root -m 644 "${HOST_SYNC_SRC}" "${HOST_SYNC_DEST}"
+sudo systemctl daemon-reload
+sudo systemctl enable "${HOST_SYNC_NAME}"
+
+# `restart`, not `start`: the unit is Type=oneshot + RemainAfterExit, so if it
+# already ran this boot, `start` would be a no-op and a redeployment after an
+# address change would silently do nothing.
+info "Running ${HOST_SYNC_NAME} (detects the current public IPv4 via IMDSv2)"
+sudo systemctl restart "${HOST_SYNC_NAME}"
+
+if ! systemctl is-active --quiet "${HOST_SYNC_NAME}"; then
+    printf '\n'
+    sudo journalctl -u "${HOST_SYNC_NAME}" -n 20 --no-pager || true
+    fail "${HOST_SYNC_NAME} failed, so ALLOWED_HOSTS is not trustworthy and the backend
+       has not been touched. The log above says why. See docs/RUNTIME_HOST_SYNC.md."
+fi
+
+# Public addresses only — this file holds no secret, which is exactly why it is
+# separate from ${ENV_FILE}.
+if [[ -r ${RUNTIME_HOST_FILE} ]]; then
+    grep -E '^(ALLOWED_HOSTS|CSRF_TRUSTED_ORIGINS)=' "${RUNTIME_HOST_FILE}" \
+        | sed 's/^/    /' || true
+fi
+
+# --------------------------------------------------------------------------
+step 'Django checks and database'
+# --------------------------------------------------------------------------
 
 info 'manage.py check'
 manage check
