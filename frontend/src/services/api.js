@@ -2,7 +2,7 @@
 //
 // Set at BUILD time by Vite from VITE_API_BASE_URL (see frontend/.env.example):
 //
-//   local development   VITE_API_BASE_URL unset -> http://127.0.0.1:8000/api
+//   local development   VITE_API_BASE_URL unset -> /api
 //                       (Vite dev server on :5173, Django on :8000, CORS allows it)
 //   production          VITE_API_BASE_URL=/api
 //                       Nginx serves the built React app and proxies /api/ to
@@ -17,7 +17,7 @@
 // Never put a secret in a VITE_* variable: everything Vite inlines is shipped
 // to the browser and readable in the built JavaScript.
 export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api';
+  import.meta.env.VITE_API_BASE_URL || '/api';
 
 // Messages shown to users are written here, deliberately. The backend's own
 // `error`/`detail` text is safe to show (the views produce it), but anything
